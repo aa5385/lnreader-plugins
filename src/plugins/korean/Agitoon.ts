@@ -2,215 +2,179 @@ import { fetchApi } from '@libs/fetch';
 import { Plugin } from '@typings/plugin';
 import { load as parseHTML } from 'cheerio';
 
-class Agitoon implements Plugin.PluginBase {
-  id = 'agit.xyz';
-  name = 'Agitoon';
-  icon = 'src/kr/agitoon/icon.png';
-  site = 'https://agit664.xyz';
-  version = '3.1.0';
+class Booktoki implements Plugin.PluginBase {
+  id = 'booktoki.com';
+  name = 'Booktoki';
+  icon = 'src/kr/booktoki/icon.png'; // 아이콘 경로 확인 필요
+  site = 'https://booktoki469.com'; // 도메인 변경 시 여기 수정
+  version = '1.0.0';
   static url: string | undefined;
 
   async checkUrl() {
-    if (!Agitoon.url) {
+    if (!Booktoki.url) {
+      // 리다이렉트 되는 주소를 찾기 위해 한번 호출
       const res = await fetchApi(this.site);
-      if (!res.ok) Agitoon.url = this.site;
-      else Agitoon.url = res.url.replace(/\/$/, '');
+      if (!res.ok) Booktoki.url = this.site;
+      else Booktoki.url = res.url.replace(/\/$/, '');
     }
   }
 
+  // 1. 소설 목록 가져오기
   async popularNovels(
     pageNo: number,
     { showLatestNovels }: Plugin.PopularNovelsOptions,
   ): Promise<Plugin.NovelItem[]> {
     await this.checkUrl();
-    const res = await fetchApi(Agitoon.url + '/novel/index.update.php', {
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-      },
-      method: 'POST',
-      body: new URLSearchParams({
-        mode: 'get_data_novel_list_p',
-        novel_menu: showLatestNovels ? '1' : '3',
-        np_day: new Date().getDay(),
-        np_rank: '1',
-        np_distributor: '0',
-        np_genre: '00',
-        np_order: '1',
-        np_genre_ex_1: '00',
-        np_genre_ex_2: '00',
-        list_limit: 20 * (pageNo - 1),
-        is_query_first: pageNo == 1,
-      }).toString(),
-    });
+    
+    // 정렬 방식이나 카테고리에 따라 URL 변경 가능 (기본: 완결소설)
+    const url = `${Booktoki.url}/novel?book=완결소설&page=${pageNo}`;
+
+    const res = await fetchApi(url);
     if (!res.ok) {
-      throw new Error(
-        `Failed to get popular novels: (${res.status}: ${res.statusText}) (try to open in webview)`,
-      );
+      throw new Error(`Failed to get popular novels: (${res.status}: ${res.statusText})`);
     }
-    const resJson = (await res.json()) as response;
+
+    const body = await res.text();
+    const $ = parseHTML(body);
     const novels: Plugin.NovelItem[] = [];
 
-    resJson?.list?.forEach(novel =>
-      novels.push({
-        name: novel.wr_subject,
-        cover: Agitoon.url + novel.np_dir + '/thumbnail/' + novel.np_thumbnail,
-        path: novel.wr_id,
-      }),
-    );
+    // Booktoki 리스트 구조 (#webtoon-list-all > li) 파싱
+    $('#webtoon-list-all > li').each((i, element) => {
+      const $e = $(element);
+      const title = $e.find('.title').text().trim();
+      let link = $e.find('.in-lable a').attr('href');
+      const cover = $e.find('.img-item img').attr('src');
+
+      if (link && title) {
+        // 링크에서 ID 추출 (예: /novel/12345 -> 12345)
+        const id = link.split('/').pop()?.split('?')[0]; 
+        
+        if (id) {
+            novels.push({
+                name: title,
+                cover: cover, // 이미지는 그대로 사용 (보통 절대경로거나 도메인 포함됨)
+                path: id,     // 소설 ID만 저장
+            });
+        }
+      }
+    });
 
     return novels;
   }
 
+  // 2. 소설 상세 정보 및 챕터 목록 가져오기
   async parseNovel(novelPath: string): Promise<Plugin.SourceNovel> {
     await this.checkUrl();
-    const result = await fetchApi(this.resolveUrl(novelPath, true)).then(res =>
-      res.text(),
-    );
-    const loadedCheerio = parseHTML(result, { decodeEntities: false });
+    // novelPath는 popularNovels에서 저장한 'id' (예: 11502769)
+    const url = `${Booktoki.url}/novel/${novelPath}`;
+    
+    const res = await fetchApi(url);
+    const body = await res.text();
+    const $ = parseHTML(body);
 
     const novel: Plugin.SourceNovel = {
       path: novelPath,
-      name: loadedCheerio('h5.pt-2').text(),
-      cover: loadedCheerio('div.col-5.pr-0.pl-0 img').attr('src'),
-      summary: loadedCheerio('.pt-1.mt-1.pb-1.mb-1').text(),
+      name: $('meta[name="subject"]').attr('content') || $('.toon-title').text().split('(')[0].trim(),
+      cover: $('meta[property="og:image"]').attr('content') || '',
+      summary: $('meta[name="description"]').attr('content') || '',
+      author: 'Unknown', // 북토끼는 작가 표시가 명확하지 않은 경우가 많음
     };
 
-    novel.author = loadedCheerio('.post-item-list-cate-v')
-      .first()
-      .text()
-      .split(' : ')[1];
-
-    const genres = loadedCheerio('.col-7 > .post-item-list-cate > span')
-      .map((index, element) => loadedCheerio(element).text().trim())
-      .get();
-
-    if (genres.length) {
-      novel.genres = genres.join(', ');
-    }
-
+    // 챕터 목록 파싱 (뷰어 페이지 내의 <select> 태그 분석)
     const chapters: Plugin.ChapterItem[] = [];
-    const res = await fetchApi(Agitoon.url + '/novel/list.update.php', {
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-      },
-      method: 'POST',
-      body: new URLSearchParams({
-        mode: 'get_data_novel_list_c',
-        wr_id_p: novelPath,
-        page_no: '1',
-        cnt_list: '10000',
-        order_type: 'Asc',
-      }).toString(),
+    
+    $('select[name="wr_id"] option').each((i, element) => {
+        const id = $(element).attr('value');
+        const title = $(element).text().trim();
+
+        if (id && title) {
+            chapters.push({
+                name: title,
+                path: id, // 챕터 ID
+                // releaseTime: null // 날짜 정보가 select 옵션에는 없음
+            });
+        }
     });
 
-    const resJson = (await res.json()) as responseBook;
-    resJson?.list?.forEach(chapter =>
-      chapters.push({
-        name: chapter.wr_subject,
-        path: chapter.wr_id + '/2',
-        releaseTime: chapter.wr_datetime,
-      }),
-    );
-
-    novel.chapters = chapters;
+    // 보통 역순(최신화->1화)이므로 뒤집어줌
+    novel.chapters = chapters.reverse();
     return novel;
   }
 
+  // 3. 챕터 본문 가져오기
   async parseChapter(chapterPath: string): Promise<string> {
     await this.checkUrl();
-    const result = await fetchApi(this.resolveUrl(chapterPath)).then(res =>
-      res.text(),
-    );
+    // chapterPath는 챕터 ID
+    const url = `${Booktoki.url}/novel/${chapterPath}`;
+    
+    const res = await fetchApi(url);
+    const body = await res.text();
+    const $ = parseHTML(body);
 
-    const loadedCheerio = parseHTML(result);
-    let content = loadedCheerio('#id_wr_content').html() || '';
+    let content = '';
+    const $container = $('#novel_content');
 
-    // gets rid of the popup thingy
-    content = content
-      .replace('팝업메뉴는 빈공간을 더치하거나 스크룰시 사라집니다', '')
-      .trim();
+    // <p> 태그가 있는 경우
+    if ($container.find('p').length > 0) {
+        $container.find('p').each((i, el) => {
+            content += $(el).text().trim() + '\n\n';
+        });
+    } else {
+        // <p> 태그가 없는 경우 HTML 처리
+        let rawHtml = $container.html();
+        if (rawHtml) {
+            content = rawHtml
+                .replace(/<br\s*\/?>/gi, '\n')
+                .replace(/<\/p>/gi, '\n\n')
+                .replace(/<[^>]+>/g, ''); // 태그 제거
+        }
+    }
+
+    // 불필요한 텍스트 제거
+    content = content.replace(/&nbsp;/g, ' ').trim();
 
     return content;
   }
 
+  // 4. 검색 기능
   async searchNovels(
     searchTerm: string,
     pageNo: number,
   ): Promise<Plugin.NovelItem[]> {
-    if (pageNo !== 1) return [];
     await this.checkUrl();
-    const rawResults = await fetchApi(Agitoon.url + '/novel/search.php', {
-      headers: {
-        'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-      },
-      method: 'POST',
-      body: new URLSearchParams({
-        mode: 'get_data_novel_list_p_sch',
-        search_novel: searchTerm,
-        list_limit: 0,
-      }).toString(),
-    });
-    const resJson = (await rawResults.json()) as response;
+    const url = `${Booktoki.url}/novel?stx=${encodeURIComponent(searchTerm)}&page=${pageNo}`;
+
+    const res = await fetchApi(url);
+    const body = await res.text();
+    const $ = parseHTML(body);
+    
     const novels: Plugin.NovelItem[] = [];
 
-    resJson?.list?.forEach(novel =>
-      novels.push({
-        name: novel.wr_subject,
-        cover:
-          Agitoon.url + '/' + novel.np_dir + '/thumbnail/' + novel.np_thumbnail,
-        path: novel.wr_id,
-      }),
-    );
+    // 리스트 파싱 로직 재사용
+    $('#webtoon-list-all > li').each((i, element) => {
+      const $e = $(element);
+      const title = $e.find('.title').text().trim();
+      let link = $e.find('.in-lable a').attr('href');
+      const cover = $e.find('.img-item img').attr('src');
+
+      if (link && title) {
+        const id = link.split('/').pop()?.split('?')[0];
+        if (id) {
+            novels.push({
+                name: title,
+                cover: cover,
+                path: id,
+            });
+        }
+      }
+    });
 
     return novels;
   }
 
   resolveUrl(path: string, isNovel?: boolean) {
-    if (!Agitoon.url)
-      fetchApi(this.site).then(
-        res => (Agitoon.url = res.url.replace(/\/$/, '')),
-      );
-    return (
-      (Agitoon.url ? Agitoon.url : this.site) +
-      (isNovel ? '/novel/list/' : '/novel/view/') +
-      path
-    );
+      return (Booktoki.url ? Booktoki.url : this.site) + '/novel/' + path;
   }
 }
 
-export default new Agitoon();
-
-type response = {
-  list_limit: number;
-  list?: ListEntity[] | null;
-  list_count: number;
-};
-type ListEntity = {
-  wr_id: string;
-  wr_subject: string;
-  np_dir: string;
-  np_type_02: string;
-  np_thumbnail: string;
-  np_author: string;
-  wr_subject2: string;
-  wr_datetime: string;
-  np_distributor: string;
-  np_genre: string;
-  np_country: string;
-  np_age: string;
-  is_scrap: number;
-};
-
-type responseBook = {
-  list?: ListEntity2[] | null;
-  download_time: string;
-};
-type ListEntity2 = {
-  wr_id: string;
-  wr_subject: string;
-  wr_datetime: string;
-  url_view1: string;
-  novel_c_style1: string;
-  novel_c_str1: string;
-  data_novel_c_view: string;
-};
+export default new Booktoki();
